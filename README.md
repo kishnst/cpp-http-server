@@ -2,19 +2,33 @@
 
 A C++17 project for building an HTTP/1.1 server from POSIX TCP sockets.
 
-## Phase 1 status
+## Phase 1 and 2 status
 
-The current executable is a sequential TCP echo server. It demonstrates:
+The current executable is a sequential HTTP/1.1 server. It demonstrates:
 
 - POSIX socket creation
 - Address reuse configuration
 - Binding and listening
 - Sequential connection acceptance
 - RAII socket descriptor ownership
-- Partial send handling
+- Incremental HTTP request parsing
+- Content-Length body framing
+- HTTP response serialization
+- Partial receive and send handling
 - `SIGINT` and `SIGTERM` shutdown
 
-HTTP parsing, routing, and concurrency are not implemented yet.
+Routing, static files, concurrency, persistent connections, and chunked transfer
+encoding are not implemented yet.
+
+## HTTP support
+
+- Methods: GET, HEAD, POST
+- Statuses: 200, 400, 404, 405, 411, 413, 414, 431, 500, 505
+- Header names are matched case-insensitively
+- POST bodies use `Content-Length`
+- HEAD responses omit the body while retaining `Content-Length`
+
+This phase closes one connection after one HTTP request.
 
 ## Requirements
 
@@ -35,13 +49,15 @@ Use `127.0.0.1:8080` as the listen address.
 
 ## Test manually
 
-With the server running, use a TCP client:
+With the server running, use `curl`:
 
 ```bash
-nc 127.0.0.1 8080
+curl -i http://127.0.0.1:8080/
+curl -i -X POST -d 'hello' http://127.0.0.1:8080/echo
+curl -I http://127.0.0.1:8080/hello
 ```
 
-Text sent through `nc` should be echoed back. Press `Ctrl+C` in the server
+Press `Ctrl+C` in the server
 terminal to request graceful shutdown.
 
 ## Automated test

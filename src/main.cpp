@@ -1,5 +1,7 @@
 #include "net/TcpListener.hpp"
 #include "net/TcpSocket.hpp"
+#include "http/HttpParser.hpp"
+#include "http/HttpResponse.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -9,6 +11,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 
 #ifdef SO_NOSIGPIPE
@@ -38,40 +41,54 @@ bool parsePort(const char* text, std::uint16_t& port)
     return true;
 }
 
-bool echoOnce(net::TcpSocket& client)
+bool sendAll(net::TcpSocket& client, const std::string& data)
 {
+    std::size_t sentTotal = 0;
+    while (sentTotal < data.size()) {
+        int sendFlags = 0;
+#ifdef MSG_NOSIGNAL
+        sendFlags |= MSG_NOSIGNAL;
+#endif
+        const ssize_t sent = ::send(
+            client.get(),
+            data.data() + sentTotal,
+            data.size() - sentTotal,
+            sendFlags);
+
+        if (sent > 0) {
+            sentTotal += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EPIPE) {
+            return false;
+        }
+        std::cerr << "send() failed: " << std::strerror(errno) << '\n';
+        return false;
+    }
+    return true;
+}
+
+bool handleHttpConnection(net::TcpSocket& client)
+{
+    http::HttpParser parser;
     char buffer[4096];
 
-    for (;;) {
+    while (parser.result() == http::ParseResult::Incomplete) {
         const ssize_t received = ::recv(client.get(), buffer, sizeof(buffer), 0);
         if (received > 0) {
-            std::size_t sentTotal = 0;
-            while (sentTotal < static_cast<std::size_t>(received)) {
-                int sendFlags = 0;
-#ifdef MSG_NOSIGNAL
-                sendFlags |= MSG_NOSIGNAL;
-#endif
-                const ssize_t sent = ::send(
-                    client.get(),
-                    buffer + sentTotal,
-                    static_cast<std::size_t>(received) - sentTotal,
-                    sendFlags);
-
-                if (sent > 0) {
-                    sentTotal += static_cast<std::size_t>(sent);
-                    continue;
-                }
-                if (sent == 0) {
-                    return false;
-                }
-                if (errno == EINTR) {
-                    continue;
-                }
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EPIPE) {
-                    return false;
-                }
-                std::cerr << "send() failed: " << std::strerror(errno) << '\n';
-                return false;
+            const http::ParseResult result = parser.feed(
+                std::string_view(buffer, static_cast<std::size_t>(received)));
+            if (result == http::ParseResult::Error) {
+                const http::HttpResponse response = http::makeTextResponse(
+                    parser.errorStatus(),
+                    "Bad HTTP request\n");
+                return sendAll(client, http::serializeResponse(response, true));
             }
             continue;
         }
@@ -81,12 +98,31 @@ bool echoOnce(net::TcpSocket& client)
         if (errno == EINTR) {
             continue;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return false;
-        }
         std::cerr << "recv() failed: " << std::strerror(errno) << '\n';
         return false;
     }
+
+    if (parser.result() != http::ParseResult::Complete) {
+        return false;
+    }
+
+    http::HttpResponse response;
+    const http::HttpRequest& request = parser.request();
+    if (request.method == http::Method::Post) {
+        response = http::makeTextResponse(
+            http::StatusCode::Ok,
+            std::string(request.body.begin(), request.body.end()));
+    } else if (request.target == "/missing") {
+        response = http::makeTextResponse(
+            http::StatusCode::NotFound, "Not Found\n");
+    } else {
+        response = http::makeTextResponse(
+            http::StatusCode::Ok, "Hello from custom HTTP server\n");
+    }
+
+    const bool includeBody =
+        request.method != http::Method::Head;
+    return sendAll(client, http::serializeResponse(response, includeBody));
 }
 
 } // namespace
@@ -121,7 +157,17 @@ int main(int argc, char* argv[])
             }
 
             std::cout << "Accepted connection\n";
-            echoOnce(*client);
+            try {
+                handleHttpConnection(*client);
+            } catch (const std::exception& error) {
+                std::cerr << "Connection handling failed: "
+                          << error.what() << '\n';
+                const http::HttpResponse response =
+                    http::makeTextResponse(
+                        http::StatusCode::InternalServerError,
+                        "Internal Server Error\n");
+                sendAll(*client, http::serializeResponse(response, true));
+            }
             std::cout << "Closed connection\n";
         }
 
